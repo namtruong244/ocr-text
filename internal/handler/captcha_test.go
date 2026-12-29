@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,8 @@ import (
 )
 
 const test1x1PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+var fourDigitsRegex = regexp.MustCompile(`^[0-9]{4}$`)
 
 type noopEngine struct{}
 
@@ -85,16 +88,9 @@ func TestCaptchaAPI_AutoSolveRealExamples(t *testing.T) {
 			t.Fatalf("%s GET: answer = %q, muốn %q", file, gAns.Answer, wantPin)
 		}
 	}
-
-	// Đã tự giải hết nên /pending phải trả mảng rỗng []
-	pRec := httptest.NewRecorder()
-	svc.ServeHTTP(pRec, httptest.NewRequest(http.MethodGet, "/pending?key=abc123", nil))
-	if pRec.Code != http.StatusOK || strings.TrimSpace(pRec.Body.String()) != "[]" {
-		t.Fatalf("/pending expected [], got %d: %q", pRec.Code, pRec.Body.String())
-	}
 }
 
-func TestCaptchaAPI_ManualFlowIdempotencyAndRules(t *testing.T) {
+func TestCaptchaAPI_FallbackRandom4DigitsAndRemovedEndpoints(t *testing.T) {
 	svc := NewService(Config{
 		APIKey:              "abc123",
 		MaxImageBytes:       2 * 1024 * 1024,
@@ -103,71 +99,24 @@ func TestCaptchaAPI_ManualFlowIdempotencyAndRules(t *testing.T) {
 		CaptchaMaxBodyBytes: DefaultCaptchaMaxBodyBytes,
 	}, noopEngine{})
 
-	// 1. POST ảnh 1x1 (OCR không giải được) -> 202 với body trống
-	body := `{"id":"test-1","nick":"<script>thu</script>","prompt":"Nhập mã","image":"` + test1x1PNG + `"}`
+	// 1. POST ảnh 1x1 (OCR không giải được) -> trả ngay 200 kèm 4 chữ số ngẫu nhiên
+	body := `{"id":"test-1","nick":"thu","prompt":"Nhập mã","image":"` + test1x1PNG + `"}`
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/captcha?key=abc123", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	svc.ServeHTTP(rec, req)
-	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
-		t.Fatalf("POST pending expected 202 empty body, got %d len=%d (%q)", rec.Code, rec.Body.Len(), rec.Body.String())
-	}
-
-	// 2. GET trước khi giải -> 204 với body trống
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/captcha?key=abc123&id=test-1", nil))
-	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 {
-		t.Fatalf("GET before answer expected 204 empty, got %d len=%d", rec.Code, rec.Body.Len())
-	}
-
-	// 3. POST trùng id khi đang chờ -> vẫn 202, không tạo bản ghi thứ 2
-	bodyDup := `{"id":"test-1","nick":"other","prompt":"other","image":"` + test1x1PNG + `"}`
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/captcha?key=abc123", strings.NewReader(bodyDup)))
-	if rec.Code != http.StatusAccepted || rec.Body.Len() != 0 {
-		t.Fatalf("dup POST pending expected 202 empty, got %d", rec.Code)
-	}
-
-	// 4. GET /pending phải có đúng 1 mục với nick gốc
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pending?key=abc123", nil))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /pending expected 200, got %d", rec.Code)
+		t.Fatalf("POST fallback expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
-	var pending []PendingCaptcha
-	if err := json.Unmarshal(rec.Body.Bytes(), &pending); err != nil {
-		t.Fatalf("unmarshal /pending: %v", err)
+	var firstAns CaptchaAnswerResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &firstAns); err != nil {
+		t.Fatalf("unmarshal fallback response: %v", err)
 	}
-	if len(pending) != 1 || pending[0].ID != "test-1" || pending[0].Nick != "<script>thu</script>" || pending[0].Age < 0 {
-		t.Fatalf("/pending sai: %+v", pending)
-	}
-
-	// 5. Validation POST /answer
-	badAnswers := []struct {
-		body string
-		code int
-	}{
-		{`{"id":"test-1","answer":"   "}`, http.StatusBadRequest},
-		{`{"id":"test-1","answer":"` + strings.Repeat("a", 65) + `"}`, http.StatusBadRequest},
-		{`{"id":"unknown","answer":"1234"}`, http.StatusNotFound},
-		{`{"id":"","answer":"1234"}`, http.StatusBadRequest},
-	}
-	for _, tc := range badAnswers {
-		rec = httptest.NewRecorder()
-		svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/answer?key=abc123", strings.NewReader(tc.body)))
-		if rec.Code != tc.code {
-			t.Errorf("POST /answer %s expected %d, got %d: %s", tc.body, tc.code, rec.Code, rec.Body.String())
-		}
+	if !fourDigitsRegex.MatchString(firstAns.Answer) {
+		t.Fatalf("fallback answer phải gồm đúng 4 chữ số, nhận %q", firstAns.Answer)
 	}
 
-	// 6. Gửi answer có khoảng trắng đầu/cuối & phân biệt hoa/thường & ký tự '{'
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/answer?key=abc123", strings.NewReader(`{"id":"test-1","answer":"  {AbC9  "}`)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /answer valid expected 200, got %d: %s", rec.Code, rec.Body.String())
-	}
-
-	// 7. GET sau khi giải nhiều lần vẫn trả 200 + cùng kết quả (không xóa)
+	// 2. GET cùng id nhiều lần vẫn trả 200 + cùng 4 chữ số đó
 	for i := 0; i < 3; i++ {
 		rec = httptest.NewRecorder()
 		svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/captcha?key=abc123&id=test-1", nil))
@@ -176,24 +125,25 @@ func TestCaptchaAPI_ManualFlowIdempotencyAndRules(t *testing.T) {
 		}
 		var ans CaptchaAnswerResponse
 		_ = json.Unmarshal(rec.Body.Bytes(), &ans)
-		if ans.Answer != "{AbC9" {
-			t.Fatalf("GET#%d answer = %q, muốn %q", i, ans.Answer, "{AbC9")
+		if ans.Answer != firstAns.Answer {
+			t.Fatalf("GET#%d answer = %q, muốn %q", i, ans.Answer, firstAns.Answer)
 		}
 	}
 
-	// 8. POST lại cùng id sau khi đã giải KHÔNG được làm mất kết quả
+	// 3. POST trùng id phải giữ nguyên kết quả 4 chữ số đã cấp (idempotent)
+	bodyDup := `{"id":"test-1","nick":"other","prompt":"other","image":"` + test1x1PNG + `"}`
 	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/captcha?key=abc123", strings.NewReader(body)))
+	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/captcha?key=abc123", strings.NewReader(bodyDup)))
 	if rec.Code != http.StatusOK {
-		t.Fatalf("dup POST after answer expected 200, got %d", rec.Code)
+		t.Fatalf("dup POST expected 200, got %d", rec.Code)
 	}
-	var ans CaptchaAnswerResponse
-	_ = json.Unmarshal(rec.Body.Bytes(), &ans)
-	if ans.Answer != "{AbC9" {
-		t.Fatalf("dup POST after answer lost result: %+v", ans)
+	var dupAns CaptchaAnswerResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &dupAns)
+	if dupAns.Answer != firstAns.Answer {
+		t.Fatalf("dup POST đổi kết quả: %q != %q", dupAns.Answer, firstAns.Answer)
 	}
 
-	// 9. GET id không tồn tại -> 404; thiếu id -> 400
+	// 4. GET id không tồn tại -> 404; thiếu id -> 400
 	rec = httptest.NewRecorder()
 	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/captcha?key=abc123&id=nope", nil))
 	if rec.Code != http.StatusNotFound {
@@ -205,19 +155,22 @@ func TestCaptchaAPI_ManualFlowIdempotencyAndRules(t *testing.T) {
 		t.Fatalf("GET empty id expected 400, got %d", rec.Code)
 	}
 
-	// 10. Đủ 64 ký tự Unicode vẫn hợp lệ
-	body2 := `{"id":"test-64","nick":"n","prompt":"p","image":"` + test1x1PNG + `"}`
-	rec = httptest.NewRecorder()
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/captcha?key=abc123", strings.NewReader(body2)))
-	if rec.Code != http.StatusAccepted {
-		t.Fatalf("POST test-64 expected 202, got %d", rec.Code)
+	// 5. Các endpoint giao diện web và giải tay đã gỡ bỏ -> 404
+	removed := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/?key=abc123", ""},
+		{http.MethodGet, "/pending?key=abc123", ""},
+		{http.MethodPost, "/answer?key=abc123", `{"id":"test-1","answer":"1234"}`},
 	}
-	rec = httptest.NewRecorder()
-	ans64 := strings.Repeat("á", 64)
-	p64, _ := json.Marshal(AnswerPostRequest{ID: "test-64", Answer: ans64})
-	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/answer?key=abc123", bytes.NewReader(p64)))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /answer 64 unicode runes expected 200, got %d: %s", rec.Code, rec.Body.String())
+	for _, ep := range removed {
+		rec = httptest.NewRecorder()
+		svc.ServeHTTP(rec, httptest.NewRequest(ep.method, ep.path, strings.NewReader(ep.body)))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("removed endpoint %s %s expected 404, got %d", ep.method, ep.path, rec.Code)
+		}
 	}
 }
 
@@ -238,8 +191,6 @@ func TestCaptchaAPI_AuthAndBodyLimit(t *testing.T) {
 		{http.MethodGet, "/", ""},
 		{http.MethodPost, "/captcha", `{"id":"1","image":"` + test1x1PNG + `"}`},
 		{http.MethodGet, "/captcha?id=1", ""},
-		{http.MethodGet, "/pending", ""},
-		{http.MethodPost, "/answer", `{"id":"1","answer":"1234"}`},
 	}
 	for _, ep := range endpoints {
 		// Thiếu key -> 401
@@ -260,11 +211,11 @@ func TestCaptchaAPI_AuthAndBodyLimit(t *testing.T) {
 		}
 	}
 
-	// Đúng key trên GET / -> 200 HTML
+	// Đúng key trên GET / -> 404 (đã bỏ Web UI)
 	rec := httptest.NewRecorder()
 	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/?key=secret-xyz", nil))
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Captcha đang chờ giải") {
-		t.Fatalf("GET / with valid key failed: %d", rec.Code)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET / with valid key expected 404, got %d", rec.Code)
 	}
 
 	// /health vẫn mở không cần key
@@ -292,11 +243,8 @@ func TestCaptchaStore_PersistenceAndTTL(t *testing.T) {
 		t.Fatalf("NewCaptchaStore 1: %v", err)
 	}
 
-	if _, created, err := st1.CreateIfAbsent(CaptchaRecord{ID: "p1", Nick: "n1", Image: test1x1PNG}); err != nil || !created {
-		t.Fatalf("CreateIfAbsent p1: created=%v err=%v", created, err)
-	}
-	if _, _, err := st1.CreateIfAbsent(CaptchaRecord{ID: "a1", Nick: "n2", Image: test1x1PNG, Answer: "9360"}); err != nil {
-		t.Fatalf("CreateIfAbsent a1: %v", err)
+	if _, created, err := st1.CreateIfAbsent(CaptchaRecord{ID: "a1", Answer: "9360"}); err != nil || !created {
+		t.Fatalf("CreateIfAbsent a1: created=%v err=%v", created, err)
 	}
 
 	// Mô phỏng restart server: tạo store mới đọc từ file.
@@ -308,16 +256,9 @@ func TestCaptchaStore_PersistenceAndTTL(t *testing.T) {
 	if rec, ok := st2.Get("a1"); !ok || rec.Answer != "9360" {
 		t.Fatalf("sau restart mất a1: ok=%v rec=%+v", ok, rec)
 	}
-	pending := st2.ListPending()
-	if len(pending) != 1 || pending[0].ID != "p1" || pending[0].Age != 300 {
-		t.Fatalf("sau restart pending sai: %+v", pending)
-	}
 
 	// Sau 10 phút -> hết hạn TTL và bị xóa.
 	cur = now.Add(10 * time.Minute)
-	if _, ok := st2.Get("p1"); ok {
-		t.Fatalf("p1 phải hết hạn sau 10 phút")
-	}
 	if _, ok := st2.Get("a1"); ok {
 		t.Fatalf("a1 phải hết hạn sau 10 phút")
 	}
@@ -332,8 +273,21 @@ func TestCaptchaAPI_LambdaV2Parity(t *testing.T) {
 		CaptchaMaxBodyBytes: DefaultCaptchaMaxBodyBytes,
 	}, noopEngine{})
 
-	jsonBody := `{"id":"lam-1","nick":"u","prompt":"p","image":"` + test1x1PNG + `"}`
+	// 1. GET / trên Lambda trả 404 (đã bỏ Web UI)
 	res, err := svc.HandleLambdaV2(context.Background(), events.APIGatewayV2HTTPRequest{
+		RawPath:               "/",
+		QueryStringParameters: map[string]string{"key": "k1"},
+		RequestContext: events.APIGatewayV2HTTPRequestContext{
+			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodGet},
+		},
+	})
+	if err != nil || res.StatusCode != http.StatusNotFound {
+		t.Fatalf("Lambda GET / expected 404, got %+v err=%v", res, err)
+	}
+
+	// 2. POST /captcha với ảnh 1x1 không giải được -> trả ngay 200 kèm 4 chữ số ngẫu nhiên
+	jsonBody := `{"id":"lam-1","nick":"u","prompt":"p","image":"` + test1x1PNG + `"}`
+	res, err = svc.HandleLambdaV2(context.Background(), events.APIGatewayV2HTTPRequest{
 		RawPath:               "/captcha",
 		QueryStringParameters: map[string]string{"key": "k1"},
 		Body:                  base64.StdEncoding.EncodeToString([]byte(jsonBody)),
@@ -342,33 +296,18 @@ func TestCaptchaAPI_LambdaV2Parity(t *testing.T) {
 			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost},
 		},
 	})
-	if err != nil || res.StatusCode != http.StatusAccepted || res.Body != "" {
-		t.Fatalf("Lambda POST /captcha failed: %+v err=%v", res, err)
-	}
-
-	res, err = svc.HandleLambdaV2(context.Background(), events.APIGatewayV2HTTPRequest{
-		RawPath:               "/captcha",
-		QueryStringParameters: map[string]string{"key": "k1", "id": "lam-1"},
-		RequestContext: events.APIGatewayV2HTTPRequestContext{
-			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodGet},
-		},
-	})
-	if err != nil || res.StatusCode != http.StatusNoContent || res.Body != "" {
-		t.Fatalf("Lambda GET pending /captcha failed: %+v err=%v", res, err)
-	}
-
-	res, err = svc.HandleLambdaV2(context.Background(), events.APIGatewayV2HTTPRequest{
-		RawPath:               "/answer",
-		QueryStringParameters: map[string]string{"key": "k1"},
-		Body:                  `{"id":"lam-1","answer":"5678"}`,
-		RequestContext: events.APIGatewayV2HTTPRequestContext{
-			HTTP: events.APIGatewayV2HTTPRequestContextHTTPDescription{Method: http.MethodPost},
-		},
-	})
 	if err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("Lambda POST /answer failed: %+v err=%v", res, err)
+		t.Fatalf("Lambda POST /captcha expected 200, got %+v err=%v", res, err)
+	}
+	var postAns CaptchaAnswerResponse
+	if err := json.Unmarshal([]byte(res.Body), &postAns); err != nil {
+		t.Fatalf("Lambda POST unmarshal: %v", err)
+	}
+	if !fourDigitsRegex.MatchString(postAns.Answer) {
+		t.Fatalf("Lambda POST fallback answer = %q, muốn 4 chữ số", postAns.Answer)
 	}
 
+	// 3. GET /captcha?id=lam-1 trả đúng 4 chữ số đó
 	res, err = svc.HandleLambdaV2(context.Background(), events.APIGatewayV2HTTPRequest{
 		RawPath:               "/captcha",
 		QueryStringParameters: map[string]string{"key": "k1", "id": "lam-1"},
@@ -377,11 +316,11 @@ func TestCaptchaAPI_LambdaV2Parity(t *testing.T) {
 		},
 	})
 	if err != nil || res.StatusCode != http.StatusOK {
-		t.Fatalf("Lambda GET answered /captcha failed: %+v err=%v", res, err)
+		t.Fatalf("Lambda GET /captcha failed: %+v err=%v", res, err)
 	}
-	var ans CaptchaAnswerResponse
-	_ = json.Unmarshal([]byte(res.Body), &ans)
-	if ans.Answer != "5678" {
-		t.Fatalf("Lambda answer = %q, muốn 5678", ans.Answer)
+	var getAns CaptchaAnswerResponse
+	_ = json.Unmarshal([]byte(res.Body), &getAns)
+	if getAns.Answer != postAns.Answer {
+		t.Fatalf("Lambda GET answer = %q, muốn %q", getAns.Answer, postAns.Answer)
 	}
 }

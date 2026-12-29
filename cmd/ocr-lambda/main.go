@@ -48,7 +48,7 @@ func main() {
 	}
 	log.Printf("Local Go OCR & Captcha API listening on http://%s", addr)
 	log.Printf("  Game endpoint : http://%s/captcha%s", addr, keySuffix)
-	log.Printf("  Solver web UI : http://%s/%s", addr, keySuffix)
+	log.Printf("  OCR endpoint  : http://%s/api/v1/ocr%s", addr, keySuffix)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}

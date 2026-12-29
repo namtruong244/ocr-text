@@ -11,30 +11,14 @@ import (
 	"time"
 )
 
-var (
-	ErrCaptchaNotFound = errors.New("không tìm thấy captcha")
-)
-
-// CaptchaRecord là bản ghi lưu trữ cho mỗi captcha game gửi tới.
+// CaptchaRecord là bản ghi lưu kết quả giải cho mỗi id captcha (phục vụ idempotency và GET /captcha).
 type CaptchaRecord struct {
 	ID        string    `json:"id"`
-	Nick      string    `json:"nick"`
-	Prompt    string    `json:"prompt"`
-	Image     string    `json:"image"`
 	CreatedAt time.Time `json:"created_at"`
-	Answer    string    `json:"answer,omitempty"`
+	Answer    string    `json:"answer"`
 }
 
-// PendingCaptcha là dữ liệu trả về từ GET /pending cho phần người giải.
-type PendingCaptcha struct {
-	ID     string `json:"id"`
-	Nick   string `json:"nick"`
-	Prompt string `json:"prompt"`
-	Image  string `json:"image"`
-	Age    int    `json:"age"`
-}
-
-// CaptchaStore lưu các captcha đang chờ/đã giải trên RAM, có TTL (mặc định 10 phút)
+// CaptchaStore lưu các kết quả captcha đã giải trên RAM theo id, có TTL (mặc định 10 phút)
 // và hỗ trợ tùy chọn lưu ra file JSON ghi nguyên tử khi cấu hình filePath.
 type CaptchaStore struct {
 	mu       sync.RWMutex
@@ -111,76 +95,6 @@ func (s *CaptchaStore) Get(id string) (CaptchaRecord, bool) {
 	return rec, ok
 }
 
-// SetAnswer lưu kết quả giải cho id còn hạn.
-func (s *CaptchaStore) SetAnswer(id, answer string) (CaptchaRecord, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-	pruned := s.pruneLocked(now)
-
-	rec, ok := s.records[id]
-	if !ok {
-		if pruned {
-			_ = s.persistLocked()
-		}
-		return CaptchaRecord{}, ErrCaptchaNotFound
-	}
-	rec.Answer = answer
-	s.records[id] = rec
-	if err := s.persistLocked(); err != nil {
-		return rec, err
-	}
-	return rec, nil
-}
-
-// ListPending trả về danh sách captcha chưa có kết quả, sắp xếp cũ nhất trước.
-func (s *CaptchaStore) ListPending() []PendingCaptcha {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := s.now()
-	if s.pruneLocked(now) {
-		_ = s.persistLocked()
-	}
-
-	out := make([]PendingCaptcha, 0)
-	type item struct {
-		createdAt time.Time
-		pending   PendingCaptcha
-	}
-	items := make([]item, 0)
-	for _, rec := range s.records {
-		if rec.Answer != "" {
-			continue
-		}
-		age := int(now.Sub(rec.CreatedAt).Seconds())
-		if age < 0 {
-			age = 0
-		}
-		items = append(items, item{
-			createdAt: rec.CreatedAt,
-			pending: PendingCaptcha{
-				ID:     rec.ID,
-				Nick:   rec.Nick,
-				Prompt: rec.Prompt,
-				Image:  rec.Image,
-				Age:    age,
-			},
-		})
-	}
-	sort.Slice(items, func(i, j int) bool {
-		if !items[i].createdAt.Equal(items[j].createdAt) {
-			return items[i].createdAt.Before(items[j].createdAt)
-		}
-		return items[i].pending.ID < items[j].pending.ID
-	})
-	for _, it := range items {
-		out = append(out, it.pending)
-	}
-	return out
-}
-
 func (s *CaptchaStore) pruneLocked(now time.Time) bool {
 	if s.ttl <= 0 {
 		return false
@@ -212,7 +126,7 @@ func (s *CaptchaStore) loadFromDisk() error {
 	}
 	now := s.now()
 	for _, rec := range list {
-		if rec.ID == "" {
+		if rec.ID == "" || rec.Answer == "" {
 			continue
 		}
 		if !rec.CreatedAt.IsZero() && now.Sub(rec.CreatedAt) >= s.ttl {

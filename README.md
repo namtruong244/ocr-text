@@ -57,21 +57,33 @@ Kết quả tạo ra file `dist/function.zip` chỉ nặng khoảng **~2.5 – 3
    - `TESSERACT_LANG`: mặc định `vie+eng` (tự động fallback về `eng` nếu thiếu `vie.traineddata`)
    - `TESSERACT_PSM`: mặc định `7` (1 dòng chữ; đặt `6` nếu ảnh có nhiều dòng)
    - `OCR_MODE`: mặc định `auto` (`auto` thử nhanh decoder ràng buộc thuần Go trước rồi mới gọi Tesseract thô nếu không khớp; `constrained` luôn ép định dạng 3 chữ số + từ chỉ số và fallback Tesseract whitelist/TSV; `raw` bỏ qua decoder ràng buộc)
-   - `CAPTCHA_TTL_SECONDS`: thời gian giữ captcha trước khi tự xóa (mặc định `600` = 10 phút)
-   - `CAPTCHA_MAX_BODY_BYTES`: giới hạn body JSON cho `/captcha` và `/answer` (mặc định `2097152` = 2 MB)
-   - `CAPTCHA_STORE_PATH`: đường dẫn file JSON lưu captcha qua các lần khởi động lại (tùy chọn; mặc định trống = chỉ lưu trên RAM để không ghi `/tmp` trên Lambda)
+   - `CAPTCHA_TTL_SECONDS`: thời gian giữ kết quả captcha theo `id` trước khi tự xóa (mặc định `600` = 10 phút)
+   - `CAPTCHA_MAX_BODY_BYTES`: giới hạn body JSON cho `/captcha` (mặc định `2097152` = 2 MB)
+   - `CAPTCHA_STORE_PATH`: đường dẫn file JSON lưu kết quả captcha qua các lần khởi động lại (tùy chọn; mặc định trống = chỉ lưu trên RAM để không ghi `/tmp` trên Lambda)
+
+### Tự động Deploy bằng GitHub Actions (`.github/workflows/deploy-lambda.yml`)
+
+Workflow tự động chạy `go test ./...`, biên dịch binary `bootstrap` (`CGO_ENABLED=0`, `provided.al2023`), đóng gói `dist/function.zip` và tự động tạo mới / cập nhật hàm Lambda + bật Function URL + đặt CloudWatch Logs retention `3 days` mỗi khi push lên nhánh `main` (hoặc bấm **Run workflow**).
+
+Cài đặt trong **GitHub Repo → Settings → Secrets and variables → Actions**:
+- **Secrets**:
+  - `AWS_ACCESS_KEY_ID` và `AWS_SECRET_ACCESS_KEY` *(hoặc dùng OIDC với `AWS_ROLE_ARN`)*
+  - `OCR_API_KEY`: khóa bí mật bảo vệ API trên Lambda
+  - `LAMBDA_ROLE_ARN` *(tùy chọn — nếu tài khoản IAM không có quyền tự tạo Role và bạn chưa tạo sẵn hàm Lambda trên Console)*
+- **Variables** *(tùy chọn, đã có mặc định)*:
+  - `AWS_REGION`: mặc định `ap-southeast-1`
+  - `LAMBDA_FUNCTION_NAME`: mặc định `ocr-captcha-api`
+  - `LAMBDA_ARCH`: mặc định `arm64` (`arm64` hoặc `x86_64`)
+  - `LAMBDA_MEMORY_MB`: mặc định `256`
 
 ---
 
-## 4. API Captcha cho Game (theo `API.md`)
+## 4. API Captcha cho Game (100% tự động, không có Web UI / giải tay)
 
 | Endpoint | Mục đích | Phản hồi chính |
 |---|---|---|
-| `POST /captcha?key=...` | Game gửi `{id, nick, prompt, image}` (PNG base64) | `200 {"answer":"9360"}` nếu OCR tự giải được ngay (4 chữ số); `202` body trống nếu chờ người giải; idempotent theo `id` |
-| `GET /captcha?key=...&id=...` | Game hỏi kết quả (~3s/lần) | `200 {"answer":"..."}` (giữ nguyên khi hỏi lại), `204` nếu chưa có, `404` nếu không tồn tại/hết hạn |
-| `GET /pending?key=...` | Lấy danh sách captcha chưa giải | `200 [{"id","nick","prompt","image","age"}]` |
-| `POST /answer?key=...` | Người giải gửi `{id, answer}` | `200` đã lưu, `400` trống hoặc >64 ký tự, `404` không có `id` |
-| `GET /?key=...` | Giao diện web (phóng to ảnh 5×, chuông báo, escape XSS) + công cụ test OCR | `200` HTML |
+| `POST /captcha?key=...` | Game gửi `{id, nick, prompt, image}` (PNG base64) | Luôn trả `200 {"answer":"9360"}` ngay lập tức: trả kết quả 4 chữ số nếu OCR giải được, hoặc trả **4 chữ số ngẫu nhiên (`0000`–`9999`)** nếu không giải được; idempotent theo `id` |
+| `GET /captcha?key=...&id=...` | Game hỏi lại kết quả theo `id` | `200 {"answer":"..."}` (giữ nguyên 4 chữ số đã cấp), `404` nếu không tồn tại/hết hạn |
 
 Tự kiểm tra local theo `API.md`:
 

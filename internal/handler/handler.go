@@ -2,17 +2,20 @@ package handler
 
 import (
 	"context"
+	crand "crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math/big"
+	mrand "math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/aws/aws-lambda-go/events"
 
@@ -26,7 +29,6 @@ const (
 
 	DefaultCaptchaTTL          = 10 * time.Minute
 	DefaultCaptchaMaxBodyBytes = 2 * 1024 * 1024 // 2 MB theo đặc tả API.md
-	MaxAnswerRunes             = 64
 )
 
 type Config struct {
@@ -116,11 +118,6 @@ type CaptchaAnswerResponse struct {
 	Answer string `json:"answer"`
 }
 
-type AnswerPostRequest struct {
-	ID     string `json:"id"`
-	Answer string `json:"answer"`
-}
-
 type Service struct {
 	cfg    Config
 	engine ocr.Engine
@@ -158,283 +155,6 @@ func (s *Service) captchaMaxBodyBytes() int {
 	return DefaultCaptchaMaxBodyBytes
 }
 
-const demoHTML = `<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Go Serverless OCR & Captcha API</title>
-  <style>
-    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
-    body { max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-    .card { border: 1px solid #8884; border-radius: 10px; padding: 1.25rem; margin-bottom: 1.25rem; }
-    .row { display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: center; margin-top: 0.75rem; }
-    button { padding: 0.55rem 1.1rem; border-radius: 6px; border: none; background: #2563eb; color: #fff; cursor: pointer; font-weight: 600; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    input[type="text"], select { padding: 0.45rem 0.6rem; border-radius: 6px; border: 1px solid #8886; }
-    pre { background: #111827; color: #e5e7eb; padding: 1rem; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; }
-    .meta { font-size: 0.9rem; opacity: 0.8; }
-    .captcha-item { border: 1px solid #8885; border-radius: 8px; padding: 0.9rem; margin-top: 0.75rem; }
-    .captcha-img { background: #fff; border: 1px solid #8886; border-radius: 4px; padding: 6px; image-rendering: pixelated; height: 75px; width: auto; max-width: 100%; display: block; margin: 0.5rem 0; }
-    .status-ok { color: #16a34a; font-weight: 600; }
-    .status-err { color: #dc2626; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <h1>Go Serverless OCR &amp; Captcha API</h1>
-  <p class="meta"><code>POST/GET /captcha</code> | <code>GET /pending</code> | <code>POST /answer</code> | <code>POST /api/v1/ocr</code> | <code>GET /health</code></p>
-
-  <div class="card">
-    <div class="row" style="margin-top:0; justify-content:space-between;">
-      <h3 style="margin:0;">Captcha đang chờ giải</h3>
-      <span id="pendingStatus" class="meta">Đang tải...</span>
-    </div>
-    <div id="pendingList"></div>
-  </div>
-
-  <div class="card">
-    <h3>Thử nghiệm trích xuất văn bản (OCR trực tiếp)</h3>
-    <div class="row">
-      <input type="file" id="fileInput" accept="image/png,image/jpeg,image/webp,image/bmp,image/tiff,image/gif" />
-      <label>Lang:
-        <select id="langSelect">
-          <option value="vie+eng" selected>vie+eng</option>
-          <option value="vie">vie</option>
-          <option value="eng">eng</option>
-        </select>
-      </label>
-      <label>PSM:
-        <select id="psmSelect">
-          <option value="7" selected>7 (Một dòng chữ)</option>
-          <option value="6">6 (Khối chữ chuẩn)</option>
-          <option value="3">3 (Trang tài liệu tự động)</option>
-        </select>
-      </label>
-      <label>Mode:
-        <select id="modeSelect">
-          <option value="auto" selected>auto (tự động)</option>
-          <option value="constrained">constrained (3 số + từ)</option>
-          <option value="raw">raw (Tesseract thô)</option>
-        </select>
-      </label>
-      <input type="text" id="apiKey" placeholder="API Key (nếu bật)" />
-      <button id="submitBtn">Nhận dạng OCR</button>
-    </div>
-    <p id="stats" class="meta">Chưa gửi ảnh.</p>
-    <pre id="textOutput">(Văn bản nhận dạng sẽ hiển thị ở đây)</pre>
-    <h4>JSON phản hồi</h4>
-    <pre id="jsonOutput">{}</pre>
-  </div>
-  <script>
-    const urlParams = new URLSearchParams(window.location.search);
-    const pageKey = urlParams.get('key') || urlParams.get('api_key') || '';
-    const seenIds = new Set();
-
-    function withKey(path) {
-      if (!pageKey) return path;
-      const sep = path.includes('?') ? '&' : '?';
-      return path + sep + 'key=' + encodeURIComponent(pageKey);
-    }
-
-    function playBeep() {
-      try {
-        const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        if (!AudioCtx) return;
-        const ctx = new AudioCtx();
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = 880;
-        gain.gain.value = 0.08;
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start();
-        osc.stop(ctx.currentTime + 0.15);
-      } catch (_) {}
-    }
-
-    function safeBase64(raw) {
-      const cleaned = String(raw || '').replace(/\s+/g, '');
-      return /^[A-Za-z0-9+/=]+$/.test(cleaned) ? cleaned : '';
-    }
-
-    async function loadPending() {
-      const statusEl = document.getElementById('pendingStatus');
-      const listEl = document.getElementById('pendingList');
-      try {
-        const res = await fetch(withKey('/pending'));
-        if (!res.ok) {
-          statusEl.textContent = 'Lỗi tải /pending (HTTP ' + res.status + ')';
-          return;
-        }
-        const items = await res.json();
-        statusEl.textContent = items.length ? ('Có ' + items.length + ' captcha chờ giải') : 'Không có captcha đang chờ';
-
-        let hasNew = false;
-        const activeIds = new Set();
-        for (const item of items) {
-          activeIds.add(item.id);
-          if (!seenIds.has(item.id)) {
-            seenIds.add(item.id);
-            hasNew = true;
-          }
-        }
-        for (const oldId of Array.from(seenIds)) {
-          if (!activeIds.has(oldId)) seenIds.delete(oldId);
-        }
-        if (hasNew) playBeep();
-
-        // Giữ lại giá trị đang gõ dở theo id để polling không xóa ô nhập.
-        const drafts = {};
-        for (const inp of listEl.querySelectorAll('input[data-captcha-id]')) {
-          drafts[inp.dataset.captchaId] = inp.value;
-        }
-        const activeEl = document.activeElement;
-        const focusedId = activeEl && activeEl.dataset ? activeEl.dataset.captchaId : '';
-
-        listEl.textContent = '';
-        for (const item of items) {
-          const card = document.createElement('div');
-          card.className = 'captcha-item';
-
-          const meta = document.createElement('div');
-          meta.className = 'meta';
-          meta.textContent = 'Nick: ' + (item.nick || '-') + ' | Tuổi: ' + item.age + 's | ID: ' + item.id;
-          card.appendChild(meta);
-
-          const prompt = document.createElement('div');
-          prompt.textContent = item.prompt || 'Nhập mã captcha:';
-          card.appendChild(prompt);
-
-          const b64 = safeBase64(item.image);
-          if (b64) {
-            const img = document.createElement('img');
-            img.className = 'captcha-img';
-            img.alt = 'captcha';
-            img.src = 'data:image/png;base64,' + b64;
-            card.appendChild(img);
-          }
-
-          const form = document.createElement('form');
-          form.className = 'row';
-          const input = document.createElement('input');
-          input.type = 'text';
-          input.placeholder = 'Nhập kết quả (tối đa 64 ký tự)';
-          input.maxLength = 64;
-          input.dataset.captchaId = item.id;
-          if (drafts[item.id]) input.value = drafts[item.id];
-
-          const sendBtn = document.createElement('button');
-          sendBtn.type = 'submit';
-          sendBtn.textContent = 'Gửi kết quả';
-
-          const msg = document.createElement('span');
-          msg.className = 'meta';
-
-          form.addEventListener('submit', async (ev) => {
-            ev.preventDefault();
-            const answer = input.value.trim();
-            if (!answer) {
-              msg.className = 'status-err';
-              msg.textContent = 'Chưa nhập kết quả.';
-              return;
-            }
-            sendBtn.disabled = true;
-            try {
-              const r = await fetch(withKey('/answer'), {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: item.id, answer })
-              });
-              if (r.ok) {
-                msg.className = 'status-ok';
-                msg.textContent = 'Đã gửi.';
-                loadPending();
-              } else {
-                const e = await r.json().catch(() => ({}));
-                msg.className = 'status-err';
-                msg.textContent = e.error || ('Lỗi HTTP ' + r.status);
-              }
-            } catch (err) {
-              msg.className = 'status-err';
-              msg.textContent = 'Lỗi kết nối: ' + err.message;
-            } finally {
-              sendBtn.disabled = false;
-            }
-          });
-
-          form.appendChild(input);
-          form.appendChild(sendBtn);
-          form.appendChild(msg);
-          card.appendChild(form);
-          listEl.appendChild(card);
-
-          if (focusedId && item.id === focusedId) input.focus();
-        }
-      } catch (err) {
-        statusEl.textContent = 'Lỗi kết nối: ' + err.message;
-      }
-    }
-
-    loadPending();
-    setInterval(loadPending, 2000);
-
-    const btn = document.getElementById('submitBtn');
-    btn.addEventListener('click', async () => {
-      const fileInput = document.getElementById('fileInput');
-      if (!fileInput.files.length) {
-        alert('Vui lòng chọn một file ảnh.');
-        return;
-      }
-      const file = fileInput.files[0];
-      const lang = encodeURIComponent(document.getElementById('langSelect').value);
-      const psm = encodeURIComponent(document.getElementById('psmSelect').value);
-      const mode = encodeURIComponent(document.getElementById('modeSelect').value);
-      const headers = { 'Content-Type': file.type || 'application/octet-stream' };
-      const key = document.getElementById('apiKey').value.trim() || pageKey;
-      if (key) headers['X-API-Key'] = key;
-
-      btn.disabled = true;
-      document.getElementById('stats').textContent = 'Đang xử lý...';
-      try {
-        const res = await fetch('/api/v1/ocr?lang=' + lang + '&psm=' + psm + '&mode=' + mode, {
-          method: 'POST',
-          headers,
-          body: file
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          document.getElementById('stats').textContent = 'Lỗi HTTP ' + res.status;
-          document.getElementById('textOutput').textContent = data.error || JSON.stringify(data);
-          document.getElementById('jsonOutput').textContent = JSON.stringify(data, null, 2);
-          return;
-        }
-        let extra = '';
-        if (data.digits || data.word) {
-          extra += ' | Số: ' + (data.digits || '-') + ' | Từ: ' + (data.word || '-');
-        }
-        if (typeof data.confidence === 'number') {
-          extra += ' | Độ tin cậy: ' + (data.confidence * 100).toFixed(1) + '%';
-        }
-        if (data.low_confidence) {
-          extra += ' [low_confidence]';
-        }
-        document.getElementById('stats').textContent =
-          'Engine: ' + data.engine + ' | Định dạng: ' + data.image_format +
-          ' (' + data.image_width + 'x' + data.image_height + 'px) | Số dòng: ' +
-          data.line_count + ' | Thời gian: ' + data.processing_ms + ' ms' + extra;
-        document.getElementById('textOutput').textContent = data.full_text || '(Không phát hiện chữ)';
-        document.getElementById('jsonOutput').textContent = JSON.stringify(data, null, 2);
-      } catch (err) {
-        document.getElementById('stats').textContent = 'Lỗi kết nối: ' + err.message;
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  </script>
-</body>
-</html>`
-
 // HandleLambdaV2 xử lý cả AWS Lambda Function URL (miễn phí 100%) và API Gateway HTTP API v2.
 func (s *Service) HandleLambdaV2(ctx context.Context, req events.APIGatewayV2HTTPRequest) (events.APIGatewayV2HTTPResponse, error) {
 	method := strings.ToUpper(req.RequestContext.HTTP.Method)
@@ -465,14 +185,6 @@ func (s *Service) HandleLambdaV2(ctx context.Context, req events.APIGatewayV2HTT
 		return jsonV2Response(http.StatusUnauthorized, ErrorResponse{Error: "API key không hợp lệ hoặc bị thiếu."}), nil
 	}
 
-	if method == http.MethodGet && path == "/" {
-		return events.APIGatewayV2HTTPResponse{
-			StatusCode: http.StatusOK,
-			Headers:    map[string]string{"Content-Type": "text/html; charset=utf-8"},
-			Body:       demoHTML,
-		}, nil
-	}
-
 	if path == "/captcha" {
 		switch method {
 		case http.MethodPost:
@@ -490,21 +202,8 @@ func (s *Service) HandleLambdaV2(ctx context.Context, req events.APIGatewayV2HTT
 		}
 	}
 
-	if method == http.MethodGet && path == "/pending" {
-		return jsonV2Response(http.StatusOK, s.store.ListPending()), nil
-	}
-
-	if method == http.MethodPost && path == "/answer" {
-		rawJSON, err := decodeLambdaBody(req.Body, req.IsBase64Encoded)
-		if err != nil {
-			return jsonV2Response(http.StatusBadRequest, ErrorResponse{Error: err.Error()}), nil
-		}
-		status, body := s.handleAnswerPost(rawJSON)
-		return jsonV2Response(status, body), nil
-	}
-
 	if method != http.MethodPost || (path != "/api/v1/ocr" && path != "/ocr") {
-		return jsonV2Response(http.StatusNotFound, ErrorResponse{Error: "Không tìm thấy endpoint. Hãy gọi POST/GET /captcha, GET /pending, POST /answer, POST /api/v1/ocr hoặc GET /health."}), nil
+		return jsonV2Response(http.StatusNotFound, ErrorResponse{Error: "Không tìm thấy endpoint. Hãy gọi POST/GET /captcha, POST /api/v1/ocr hoặc GET /health."}), nil
 	}
 
 	contentType := strings.ToLower(headerCaseInsensitive(req.Headers, "content-type"))
@@ -543,13 +242,6 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodGet && r.URL.Path == "/" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, demoHTML)
-		return
-	}
-
 	if r.URL.Path == "/captcha" {
 		switch r.Method {
 		case http.MethodPost:
@@ -568,23 +260,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if r.Method == http.MethodGet && r.URL.Path == "/pending" {
-		writeJSON(w, http.StatusOK, s.store.ListPending())
-		return
-	}
-
-	if r.Method == http.MethodPost && r.URL.Path == "/answer" {
-		rawJSON, ok := s.readLimitedBody(w, r, s.captchaMaxBodyBytes())
-		if !ok {
-			return
-		}
-		status, body := s.handleAnswerPost(rawJSON)
-		writeJSON(w, status, body)
-		return
-	}
-
 	if r.Method != http.MethodPost || (r.URL.Path != "/api/v1/ocr" && r.URL.Path != "/ocr") {
-		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "Không tìm thấy endpoint. Hãy gọi POST/GET /captcha, GET /pending, POST /answer, POST /api/v1/ocr hoặc GET /health."})
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "Không tìm thấy endpoint. Hãy gọi POST/GET /captcha, POST /api/v1/ocr hoặc GET /health."})
 		return
 	}
 
@@ -822,7 +499,7 @@ func (s *Service) handleCaptchaPost(ctx context.Context, rawJSON []byte) (int, a
 		return http.StatusBadRequest, ErrorResponse{Error: "thiếu trường id"}
 	}
 
-	// Giải mã Base64 để kiểm tra hợp lệ và chuẩn hóa lại chuỗi image (bỏ khoảng trắng/data URI nếu có).
+	// Giải mã Base64 để kiểm tra hợp lệ và giới hạn kích thước ảnh.
 	maxImg := s.cfg.MaxImageBytes
 	if maxImg <= 0 {
 		maxImg = s.captchaMaxBodyBytes()
@@ -832,16 +509,12 @@ func (s *Service) handleCaptchaPost(ctx context.Context, rawJSON []byte) (int, a
 		return mapErrorStatus(err), ErrorResponse{Error: err.Error()}
 	}
 
-	// Idempotent: nếu id đã tồn tại và còn hạn, không tạo bản ghi mới, không xóa/ghi đè answer.
-	if existing, ok := s.store.Get(payload.ID); ok {
-		if existing.Answer != "" {
-			return http.StatusOK, CaptchaAnswerResponse{Answer: existing.Answer}
-		}
-		return http.StatusAccepted, nil
+	// Idempotent: nếu id đã tồn tại và còn hạn, trả lại đúng kết quả đã sinh trước đó.
+	if existing, ok := s.store.Get(payload.ID); ok && existing.Answer != "" {
+		return http.StatusOK, CaptchaAnswerResponse{Answer: existing.Answer}
 	}
 
-	// Thử giải nhanh bằng template thuần Go (~1-3 ms). Nếu chưa giải được (ví dụ ảnh test 1x1
-	// hoặc dạng ảnh lạ), lưu bản ghi chờ người giải và trả 202 với body trống.
+	// Giải nhanh bằng template thuần Go (~1-3 ms). Nếu không giải được, trả ngay 4 chữ số ngẫu nhiên.
 	ocrCtx, cancel := context.WithTimeout(ctx, s.cfg.OCRTimeout)
 	defer cancel()
 
@@ -858,22 +531,26 @@ func (s *Service) handleCaptchaPost(ctx context.Context, rawJSON []byte) (int, a
 			answer = cRes.Digits + strconv.Itoa(digitVal)
 		}
 	}
+	if answer == "" {
+		answer = randomFourDigits()
+	}
 
 	rec := CaptchaRecord{
 		ID:     payload.ID,
-		Nick:   payload.Nick,
-		Prompt: payload.Prompt,
-		Image:  base64.StdEncoding.EncodeToString(imgBytes),
 		Answer: answer,
 	}
 	stored, _, err := s.store.CreateIfAbsent(rec)
 	if err != nil {
 		return http.StatusInternalServerError, ErrorResponse{Error: err.Error()}
 	}
-	if stored.Answer != "" {
-		return http.StatusOK, CaptchaAnswerResponse{Answer: stored.Answer}
+	return http.StatusOK, CaptchaAnswerResponse{Answer: stored.Answer}
+}
+
+func randomFourDigits() string {
+	if n, err := crand.Int(crand.Reader, big.NewInt(10000)); err == nil {
+		return fmt.Sprintf("%04d", n.Int64())
 	}
-	return http.StatusAccepted, nil
+	return fmt.Sprintf("%04d", mrand.IntN(10000))
 }
 
 func (s *Service) handleCaptchaGet(id string) (int, any) {
@@ -884,42 +561,7 @@ func (s *Service) handleCaptchaGet(id string) (int, any) {
 	if !ok {
 		return http.StatusNotFound, ErrorResponse{Error: "không tìm thấy id"}
 	}
-	if rec.Answer == "" {
-		return http.StatusNoContent, nil
-	}
 	return http.StatusOK, CaptchaAnswerResponse{Answer: rec.Answer}
-}
-
-func (s *Service) handleAnswerPost(rawJSON []byte) (int, any) {
-	if len(rawJSON) > s.captchaMaxBodyBytes() {
-		return http.StatusRequestEntityTooLarge, ErrorResponse{Error: "dung lượng body vượt quá giới hạn cho phép"}
-	}
-	var payload AnswerPostRequest
-	if err := json.Unmarshal(rawJSON, &payload); err != nil {
-		return http.StatusBadRequest, ErrorResponse{Error: "JSON không hợp lệ"}
-	}
-	if payload.ID == "" {
-		return http.StatusBadRequest, ErrorResponse{Error: "thiếu trường id"}
-	}
-	// Giữ nguyên hoa/thường, chỉ cắt khoảng trắng đầu/cuối; giới hạn tối đa 64 ký tự Unicode.
-	answer := strings.TrimSpace(payload.Answer)
-	if answer == "" {
-		return http.StatusBadRequest, ErrorResponse{Error: "kết quả trống"}
-	}
-	if utf8.RuneCountInString(answer) > MaxAnswerRunes {
-		return http.StatusBadRequest, ErrorResponse{Error: "kết quả quá dài (tối đa 64 ký tự)"}
-	}
-	rec, err := s.store.SetAnswer(payload.ID, answer)
-	if err != nil {
-		if errors.Is(err, ErrCaptchaNotFound) {
-			return http.StatusNotFound, ErrorResponse{Error: "không tìm thấy id"}
-		}
-		return http.StatusInternalServerError, ErrorResponse{Error: err.Error()}
-	}
-	return http.StatusOK, map[string]string{
-		"id":     rec.ID,
-		"answer": rec.Answer,
-	}
 }
 
 func (s *Service) readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int) ([]byte, bool) {

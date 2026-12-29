@@ -1,0 +1,208 @@
+name: Deploy to AWS Lambda
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'example/**'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-aws-lambda
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy Go Lambda (Always Free)
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || secrets.AWS_REGION || 'ap-southeast-1' }}
+      FUNCTION_NAME: ${{ vars.LAMBDA_FUNCTION_NAME || secrets.LAMBDA_FUNCTION_NAME || 'ocr-captcha-api' }}
+      LAMBDA_ARCH: ${{ vars.LAMBDA_ARCH || 'arm64' }}
+      LAMBDA_MEMORY_MB: ${{ vars.LAMBDA_MEMORY_MB || '256' }}
+      LAMBDA_TIMEOUT_SEC: ${{ vars.LAMBDA_TIMEOUT_SEC || '10' }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit tests
+        run: go test ./...
+
+      - name: Build Linux bootstrap & package dist/function.zip
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          case "$LAMBDA_ARCH" in
+            arm64)
+              GOARCH_TARGET="arm64"
+              AWS_ARCH="arm64"
+              ;;
+            amd64|x86_64)
+              GOARCH_TARGET="amd64"
+              AWS_ARCH="x86_64"
+              ;;
+            *)
+              echo "::error::LAMBDA_ARCH không hợp lệ: $LAMBDA_ARCH (chỉ hỗ trợ arm64 hoặc x86_64)"
+              exit 1
+              ;;
+          esac
+
+          echo "AWS_ARCH=$AWS_ARCH" >> "$GITHUB_ENV"
+
+          CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH_TARGET" \
+            go build -trimpath -tags lambda.norpc -ldflags="-s -w" -o dist/bootstrap ./cmd/ocr-lambda
+
+          go run ./scripts/packzip.go -bin dist/bootstrap -out dist/function.zip
+          ls -lh dist/bootstrap dist/function.zip
+
+      - name: Configure AWS credentials (OIDC)
+        if: ${{ secrets.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Configure AWS credentials (IAM Access Key)
+        if: ${{ secrets.AWS_ROLE_ARN == '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy function.zip to AWS Lambda
+        env:
+          OCR_API_KEY: ${{ secrets.OCR_API_KEY }}
+          LAMBDA_ROLE_ARN: ${{ secrets.LAMBDA_ROLE_ARN || vars.LAMBDA_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          if aws lambda get-function --function-name "$FUNCTION_NAME" >/dev/null 2>&1; then
+            echo "==> Cập nhật code cho Lambda function '$FUNCTION_NAME'..."
+            aws lambda update-function-code \
+              --function-name "$FUNCTION_NAME" \
+              --zip-file fileb://dist/function.zip \
+              --architectures "$AWS_ARCH" >/dev/null
+
+            aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+            if [ -n "$OCR_API_KEY" ]; then
+              echo "==> Đồng bộ biến môi trường OCR_API_KEY (giữ nguyên các biến khác)..."
+              CURRENT_ENV=$(aws lambda get-function-configuration \
+                --function-name "$FUNCTION_NAME" \
+                --query 'Environment.Variables' \
+                --output json)
+              if [ "$CURRENT_ENV" = "null" ] || [ -z "$CURRENT_ENV" ]; then
+                CURRENT_ENV='{}'
+              fi
+              ENV_PAYLOAD=$(jq -cn --argjson cur "$CURRENT_ENV" --arg key "$OCR_API_KEY" \
+                '{Variables: ($cur + {OCR_API_KEY: $key})}')
+              aws lambda update-function-configuration \
+                --function-name "$FUNCTION_NAME" \
+                --environment "$ENV_PAYLOAD" >/dev/null
+              aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+            fi
+          else
+            echo "==> Lambda function '$FUNCTION_NAME' chưa tồn tại, tiến hành khởi tạo mới..."
+            ROLE_ARN="$LAMBDA_ROLE_ARN"
+
+            if [ -z "$ROLE_ARN" ]; then
+              ROLE_NAME="${FUNCTION_NAME}-lambda-role"
+              if aws iam get-role --role-name "$ROLE_NAME" >/dev/null 2>&1; then
+                ROLE_ARN=$(aws iam get-role --role-name "$ROLE_NAME" --query 'Role.Arn' --output text)
+              else
+                echo "==> Tự động tạo IAM Execution Role '$ROLE_NAME'..."
+                TRUST_POLICY='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"lambda.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
+                ROLE_ARN=$(aws iam create-role \
+                  --role-name "$ROLE_NAME" \
+                  --assume-role-policy-document "$TRUST_POLICY" \
+                  --query 'Role.Arn' \
+                  --output text) || {
+                  echo "::error::Không thể tự tạo IAM Role. Hãy tạo sẵn hàm Lambda '$FUNCTION_NAME' trên AWS Console (chỉ cần 1 lần) hoặc truyền secret LAMBDA_ROLE_ARN."
+                  exit 1
+                }
+                aws iam attach-role-policy \
+                  --role-name "$ROLE_NAME" \
+                  --policy-arn arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+                echo "==> Chờ 10 giây để AWS IAM Role sẵn sàng..."
+                sleep 10
+              fi
+            fi
+
+            CREATE_ARGS=(
+              --function-name "$FUNCTION_NAME"
+              --runtime provided.al2023
+              --architectures "$AWS_ARCH"
+              --role "$ROLE_ARN"
+              --handler bootstrap
+              --zip-file fileb://dist/function.zip
+              --memory-size "$LAMBDA_MEMORY_MB"
+              --timeout "$LAMBDA_TIMEOUT_SEC"
+            )
+
+            if [ -n "$OCR_API_KEY" ]; then
+              ENV_PAYLOAD=$(jq -cn --arg key "$OCR_API_KEY" '{Variables: {OCR_API_KEY: $key}}')
+              CREATE_ARGS+=(--environment "$ENV_PAYLOAD")
+            fi
+
+            aws lambda create-function "${CREATE_ARGS[@]}" >/dev/null
+            aws lambda wait function-active-v2 --function-name "$FUNCTION_NAME"
+          fi
+
+          # Đảm bảo Function URL được bật (Always Free thay cho API Gateway)
+          if ! aws lambda get-function-url-config --function-name "$FUNCTION_NAME" >/dev/null 2>&1; then
+            echo "==> Bật Lambda Function URL (AuthType=NONE, bảo vệ bằng OCR_API_KEY)..."
+            aws lambda create-function-url-config \
+              --function-name "$FUNCTION_NAME" \
+              --auth-type NONE >/dev/null || true
+
+            aws lambda add-permission \
+              --function-name "$FUNCTION_NAME" \
+              --statement-id FunctionURLAllowPublicAccess \
+              --action lambda:InvokeFunctionUrl \
+              --principal "*" \
+              --function-url-auth-type NONE >/dev/null 2>&1 || true
+
+            aws lambda add-permission \
+              --function-name "$FUNCTION_NAME" \
+              --statement-id FunctionURLAllowPublicInvoke \
+              --action lambda:InvokeFunction \
+              --principal "*" \
+              --invoked-via-function-url >/dev/null 2>&1 || true
+          fi
+
+          # Giữ CloudWatch Logs trong hạn mức 5 GB Always Free (retention = 3 ngày)
+          LOG_GROUP="/aws/lambda/${FUNCTION_NAME}"
+          aws logs create-log-group --log-group-name "$LOG_GROUP" 2>/dev/null || true
+          aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days 3 2>/dev/null || true
+
+          FUNC_URL=$(aws lambda get-function-url-config \
+            --function-name "$FUNCTION_NAME" \
+            --query 'FunctionUrl' \
+            --output text 2>/dev/null || echo "")
+
+          {
+            echo "### Triển khai AWS Lambda thành công"
+            echo "- **Function**: \`$FUNCTION_NAME\` (\`$AWS_ARCH\`, \`provided.al2023\`)"
+            echo "- **Region**: \`$AWS_REGION\`"
+            if [ -n "$FUNC_URL" ] && [ "$FUNC_URL" != "None" ]; then
+              echo "- **Health Check**: ${FUNC_URL}health"
+              echo "- **Game Captcha Endpoint**: \`${FUNC_URL}captcha?key=<OCR_API_KEY>\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
