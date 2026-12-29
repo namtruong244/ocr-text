@@ -53,14 +53,42 @@ Kết quả tạo ra file `dist/function.zip` chỉ nặng khoảng **~2.5 – 3
 3. **Gắn Tesseract Lambda Layer**:
    - Gắn 1 Layer chứa `/opt/bin/tesseract`, `/opt/lib/` và `/opt/share/tessdata/eng.traineddata` (+ `vie.traineddata` nếu cần Tiếng Việt). Bạn có thể tạo Layer miễn phí ngay trên trình duyệt bằng **AWS CloudShell** với script `scripts/build_al2023_layer_cloudshell.sh`.
 4. **Biến môi trường (Environment variables)**:
-   - `OCR_API_KEY`: khóa bí mật tùy chọn của bạn (ví dụ `my-secret-key`)
+   - `OCR_API_KEY`: khóa bí mật (truyền qua `?key=...`, `?api_key=...` hoặc header `X-API-Key`; bắt buộc trên mọi endpoint trừ `/health` khi được đặt)
    - `TESSERACT_LANG`: mặc định `vie+eng` (tự động fallback về `eng` nếu thiếu `vie.traineddata`)
    - `TESSERACT_PSM`: mặc định `7` (1 dòng chữ; đặt `6` nếu ảnh có nhiều dòng)
    - `OCR_MODE`: mặc định `auto` (`auto` thử nhanh decoder ràng buộc thuần Go trước rồi mới gọi Tesseract thô nếu không khớp; `constrained` luôn ép định dạng 3 chữ số + từ chỉ số và fallback Tesseract whitelist/TSV; `raw` bỏ qua decoder ràng buộc)
+   - `CAPTCHA_TTL_SECONDS`: thời gian giữ captcha trước khi tự xóa (mặc định `600` = 10 phút)
+   - `CAPTCHA_MAX_BODY_BYTES`: giới hạn body JSON cho `/captcha` và `/answer` (mặc định `2097152` = 2 MB)
+   - `CAPTCHA_STORE_PATH`: đường dẫn file JSON lưu captcha qua các lần khởi động lại (tùy chọn; mặc định trống = chỉ lưu trên RAM để không ghi `/tmp` trên Lambda)
 
 ---
 
-## 4. Định dạng ảnh mẫu hỗ trợ (Constrained OCR)
+## 4. API Captcha cho Game (theo `API.md`)
+
+| Endpoint | Mục đích | Phản hồi chính |
+|---|---|---|
+| `POST /captcha?key=...` | Game gửi `{id, nick, prompt, image}` (PNG base64) | `200 {"answer":"9360"}` nếu OCR tự giải được ngay (4 chữ số); `202` body trống nếu chờ người giải; idempotent theo `id` |
+| `GET /captcha?key=...&id=...` | Game hỏi kết quả (~3s/lần) | `200 {"answer":"..."}` (giữ nguyên khi hỏi lại), `204` nếu chưa có, `404` nếu không tồn tại/hết hạn |
+| `GET /pending?key=...` | Lấy danh sách captcha chưa giải | `200 [{"id","nick","prompt","image","age"}]` |
+| `POST /answer?key=...` | Người giải gửi `{id, answer}` | `200` đã lưu, `400` trống hoặc >64 ký tự, `404` không có `id` |
+| `GET /?key=...` | Giao diện web (phóng to ảnh 5×, chuông báo, escape XSS) + công cụ test OCR | `200` HTML |
+
+Tự kiểm tra local theo `API.md`:
+
+```powershell
+$env:ADDR = "127.0.0.1:8258"
+$env:OCR_API_KEY = "abc123"
+$env:CAPTCHA_STORE_PATH = "data/captchas.json"
+go run ./cmd/ocr-lambda
+
+# Terminal khác:
+curl.exe -i -X POST "http://127.0.0.1:8258/captcha?key=abc123" -H "Content-Type: application/json" --data-binary "@test.json"
+curl.exe -i "http://127.0.0.1:8258/captcha?key=abc123&id=test-1"
+```
+
+---
+
+## 5. Định dạng ảnh mẫu hỗ trợ (Constrained OCR)
 
 Pipeline hỗ trợ thêm bộ decoder ràng buộc từ vựng (`internal/ocr/constrained.go`, thuần Go, `CGO_ENABLED=0`) cho định dạng:
 
@@ -73,7 +101,7 @@ Pipeline hỗ trợ thêm bộ decoder ràng buộc từ vựng (`internal/ocr/c
 
 ---
 
-## 5. Gọi thử API
+## 6. Gọi thử API
 
 ### Cách 1: Gửi trực tiếp file ảnh binary (Nhanh nhất & tiết kiệm băng thông nhất)
 

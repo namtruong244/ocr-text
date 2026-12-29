@@ -9,6 +9,10 @@
 *.test
 *.out
 
+# Local runtime state
+/data/
+/captchas.json
+
 # Environment / secrets
 .env
 .env.*

@@ -14,10 +14,16 @@ import (
 )
 
 // Khởi tạo 1 lần ở global scope để tái sử dụng cho các lần gọi warm invocation trên AWS Lambda.
-var service = handler.NewService(
-	handler.LoadConfigFromEnv(),
-	ocr.NewTesseractCLIEngineFromEnv(),
-)
+var service = initService()
+
+func initService() *handler.Service {
+	cfg := handler.LoadConfigFromEnv()
+	store, err := handler.NewCaptchaStore(cfg.CaptchaTTL, cfg.CaptchaStorePath)
+	if err != nil {
+		log.Fatalf("không thể khởi tạo captcha store: %v", err)
+	}
+	return handler.NewServiceWithStore(cfg, ocr.NewTesseractCLIEngineFromEnv(), store)
+}
 
 func main() {
 	if os.Getenv("AWS_LAMBDA_RUNTIME_API") != "" {
@@ -36,7 +42,13 @@ func main() {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 	}
-	log.Printf("Local Go OCR API listening on http://%s", addr)
+	keySuffix := ""
+	if strings.TrimSpace(os.Getenv("OCR_API_KEY")) != "" {
+		keySuffix = "?key=<OCR_API_KEY>"
+	}
+	log.Printf("Local Go OCR & Captcha API listening on http://%s", addr)
+	log.Printf("  Game endpoint : http://%s/captcha%s", addr, keySuffix)
+	log.Printf("  Solver web UI : http://%s/%s", addr, keySuffix)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
 	}
