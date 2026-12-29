@@ -71,15 +71,30 @@ jobs:
           go run ./scripts/packzip.go -bin dist/bootstrap -out dist/function.zip
           ls -lh dist/bootstrap dist/function.zip
 
+      - name: Check AWS credentials mode
+        id: aws_creds
+        env:
+          CHECK_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+          CHECK_ACCESS_KEY: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        run: |
+          if [ -n "$CHECK_ROLE_ARN" ]; then
+            echo "mode=oidc" >> "$GITHUB_OUTPUT"
+          elif [ -n "$CHECK_ACCESS_KEY" ]; then
+            echo "mode=access_key" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Chưa cấu hình AWS Secrets! Vui lòng vào Settings -> Secrets and variables -> Actions thêm AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY (hoặc AWS_ROLE_ARN)."
+            exit 1
+          fi
+
       - name: Configure AWS credentials (OIDC)
-        if: ${{ secrets.AWS_ROLE_ARN != '' }}
+        if: steps.aws_creds.outputs.mode == 'oidc'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Configure AWS credentials (IAM Access Key)
-        if: ${{ secrets.AWS_ROLE_ARN == '' }}
+        if: steps.aws_creds.outputs.mode == 'access_key'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
